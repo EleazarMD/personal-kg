@@ -38,6 +38,8 @@ class GraphStore:
     
     def connect(self):
         """Connect to Neo4j."""
+        if not self._password:
+            raise RuntimeError(f"No Neo4j credentials for {self._uri}; per-user graphs resolve them from Infisical")
         self.driver = GraphDatabase.driver(
             self._uri,
             auth=(self._user, self._password)

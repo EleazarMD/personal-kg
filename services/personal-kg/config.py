@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     # Neo4j (Knowledge Graph)
     neo4j_uri: str = os.getenv("NEO4J_URI", "bolt://localhost:7687")
     neo4j_user: str = os.getenv("NEO4J_USER", "neo4j")
-    neo4j_password: str = os.getenv("NEO4J_PASSWORD", "password")
+    neo4j_password: str = os.getenv("NEO4J_PASSWORD", "")
     
     # ChromaDB (Vector Store)
     chromadb_path: str = os.getenv("CHROMADB_PATH", "./data/chromadb")

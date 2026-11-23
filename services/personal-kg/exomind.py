@@ -343,11 +343,11 @@ class ExomindService:
 
 # ─── Module singleton ───────────────────────────────────────────────
 
-_service: Optional[ExomindService] = None
+_services: Dict[str, ExomindService] = {}
 
 
-def get_exomind_service() -> ExomindService:
-    global _service
-    if _service is None:
-        _service = ExomindService()
-    return _service
+def get_exomind_service(user_id: str) -> ExomindService:
+    if user_id not in _services:
+        from pic_routes import get_pic_store
+        _services[user_id] = ExomindService(graph_store=get_pic_store(user_id).graph)
+    return _services[user_id]

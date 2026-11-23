@@ -396,7 +396,9 @@ async def get_context_capsule(
         except Exception:
             pass
 
-    service = get_exomind_service()
+    if not uid:
+        raise HTTPException(status_code=401, detail="Authenticated user_id is required")
+    service = get_exomind_service(uid)
     capsule = service.build_capsule(
         surface=surface,
         contact_email=contact,
