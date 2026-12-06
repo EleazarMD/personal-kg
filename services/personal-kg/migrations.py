@@ -100,7 +100,7 @@ _BACKFILLS: List[str] = [
 # ---------------------------------------------------------------------------
 
 
-def run_migrations(driver: Driver, embedding_dims: int = 768) -> dict:
+def run_migrations(driver: Driver, embedding_dims: int = 2048) -> dict:
     """
     Apply all idempotent migrations. Returns a summary dict for logging.
 
@@ -108,7 +108,7 @@ def run_migrations(driver: Driver, embedding_dims: int = 768) -> dict:
         driver: Connected Neo4j driver.
         embedding_dims: Dimension of vectors stored in `embedding` fields.
             Must match the embedding model used by `embeddings.py`. Default
-            768 matches `nomic-embed-text`. Changing this after data exists
+            2048 matches the production embedder nvidia/llama-3.2-nv-embedqa-1b-v2. Changing this after data exists
             will NOT drop/recreate indexes automatically — the CREATE IF NOT
             EXISTS will silently skip. Drop by hand if you change models.
 

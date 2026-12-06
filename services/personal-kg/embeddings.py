@@ -164,3 +164,27 @@ def get_embedder() -> Embedder:
     if _embedder is None:
         _embedder = Embedder()
     return _embedder
+
+
+async def embed_and_tag_node(driver, label: str, node_id: str, text: str) -> bool:
+    """Embed `text` and persist the vector onto the node — the write-time
+    embedding path. Labels are a fixed internal allowlist, never user input.
+    Returns True when the vector was written."""
+    if label not in {"Observation", "Preference", "ProfilePreference", "EventPreference", "SystemPreference", "Insight", "CommunicationStyle"}:
+        return False
+    if not text or not text.strip() or not node_id:
+        return False
+    vec = await get_embedder().embed(text)
+    if not vec:
+        return False
+    try:
+        with driver.session() as session:
+            session.run(
+                "MATCH (n:" + label + " {id: $id}) SET n.embedding = $emb",
+                id=node_id,
+                emb=vec,
+            )
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("embed_and_tag_node failed for %s %s: %s", label, node_id, e)
+        return False
