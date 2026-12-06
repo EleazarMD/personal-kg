@@ -640,16 +640,24 @@ async def composition_context(
         bundle["communication_styles"] = []
         bundle.setdefault("warnings", []).append(f"styles: {e}")
 
-    # 3. contact context — relationship state for the addressee
+    # 3. contact context — relationship state and confirmed sends
     if contact:
         try:
             with store.graph.driver.session() as session:
                 rows = session.run(
                     """
-                    MATCH (o:Observation)
-                    WHERE toLower(o.observation) CONTAINS toLower($contact)
-                    RETURN o.observation AS observation, o.created_at AS at
-                    ORDER BY o.created_at DESC LIMIT 5
+                    CALL {
+                        MATCH (o:Observation)
+                        WHERE toLower(o.observation) CONTAINS toLower($contact)
+                        RETURN o.observation AS observation, toString(o.created_at) AS at
+                        UNION ALL
+                        MATCH (:Person {email: toLower(trim($contact))})
+                              -[:HAD_INTERACTION]->(i:Interaction {type: 'email_sent'})
+                        RETURN 'Sent email: ' + coalesce(i.subject, '(No Subject)') AS observation,
+                               toString(i.timestamp) AS at
+                    }
+                    RETURN observation, at
+                    ORDER BY at DESC LIMIT 5
                     """,
                     contact=contact,
                 )
