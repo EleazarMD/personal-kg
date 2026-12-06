@@ -1,23 +1,32 @@
 """PIC (Personal Identity Core) routes for identity, preferences, and goals."""
 import logging
+import os
 logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, HTTPException, Request, Header
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel
-from datetime import datetime
+from datetime import datetime, timedelta
 from graph_store import GraphStore
 from config import get_settings
 
-# Unified token support
+# Unified token support. Load unified_token.py by file path so the CIG
+# directory is never added to sys.path — prepending it shadows this
+# package's own `api` module when uvicorn re-imports "api:app" under
+# `python api.py`, which broke service startup.
 try:
-    import sys, os
-    _cig_path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "cig")
-    if os.path.isdir(_cig_path) and _cig_path not in sys.path:
-        sys.path.insert(0, _cig_path)
-    from unified_token import verify_token as _verify_unified
+    import importlib.util as _ilu
+    _ut_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "..", "cig", "unified_token.py")
+    )
+    import sys as _sys
+    _spec = _ilu.spec_from_file_location("unified_token", _ut_path)
+    _mod = _ilu.module_from_spec(_spec)
+    _sys.modules["unified_token"] = _mod  # register before exec: @dataclass looks up sys.modules[__module__]
+    _spec.loader.exec_module(_mod)
+    _verify_unified = _mod.verify_token
     _UNIFIED_AVAILABLE = True
-except ImportError:
+except Exception:
     _UNIFIED_AVAILABLE = False
 
 settings = get_settings()
@@ -227,6 +236,64 @@ class PICStore:
             """, user_id=user_id, limit=limit)
             return [dict(r["p"]) for r in result]
 
+    _PULSE_ENTRY_KINDS = {
+        "health_snapshot", "activity_log", "nutrition_log", "mood_log",
+        "mood_assessment", "sleep_session", "water_log",
+        "meditation_session", "espresso_shot", "body_metric",
+    }
+
+    def record_pulse_entries(self, entries: List[Dict[str, Any]], user_id: str) -> Dict[str, Any]:
+        """Merge PulseCore time-series entries as :PulseEntry nodes.
+
+        Idempotent on (user_id, client_id) — the iOS client resends a 24h
+        overlap window each sync, so MERGE keeps retries side-effect free.
+        """
+        rows = []
+        skipped = 0
+        for e in entries:
+            kind = str(e.get("kind") or "").strip()
+            client_id = str(e.get("client_id") or "").strip()
+            ts = str(e.get("timestamp") or "").strip()
+            data = e.get("data")
+            if kind not in self._PULSE_ENTRY_KINDS or not client_id or not ts or not isinstance(data, dict):
+                skipped += 1
+                continue
+            props = {k: v for k, v in data.items() if k not in ("user_id", "client_id", "kind", "id")}
+            props["kind"] = kind
+            props["timestamp"] = ts
+            rows.append({"client_id": client_id, "props": props})
+
+        merged = 0
+        if rows:
+            with self.graph.driver.session() as session:
+                result = session.run("""
+                    UNWIND $rows AS r
+                    MERGE (n:PulseEntry {user_id: $user_id, client_id: r.client_id})
+                    SET n += r.props, n.source = 'pulsecore', n.synced_at = datetime()
+                    RETURN count(n) AS merged
+                """, user_id=user_id, rows=rows).single()
+                merged = result["merged"] if result else 0
+
+        return {"accepted": len(rows), "merged": merged, "skipped": skipped}
+
+    def pulse_summary(self, user_id: str, days: int = 14) -> Dict[str, Any]:
+        """Per-kind counts + latest timestamp over a rolling window."""
+        cutoff = (datetime.utcnow() - timedelta(days=days)).isoformat()
+        with self.graph.driver.session() as session:
+            result = session.run("""
+                MATCH (n:PulseEntry {user_id: $user_id})
+                WHERE n.timestamp >= $cutoff
+                RETURN n.kind AS kind, count(n) AS count, max(n.timestamp) AS latest
+                ORDER BY kind
+            """, user_id=user_id, cutoff=cutoff)
+            kinds = [dict(r) for r in result]
+            total = session.run(
+                "MATCH (n:PulseEntry {user_id: $user_id}) RETURN count(n) AS c",
+                user_id=user_id,
+            ).single()
+        return {"user_id": user_id, "days": days, "kinds": kinds,
+                "total_entries": total["c"] if total else 0}
+
         with self.graph.driver.session() as session:
             session.run("""
                 MERGE (h:HealthProfile {user_id: $user_id})
@@ -285,9 +352,23 @@ class PICStore:
                         RETURN p
                         ORDER BY p.created_at DESC
                     """)
-            return [dict(record["p"]) for record in result]
+            import json as _json
+            out = []
+            for record in result:
+                p = dict(record["p"])
+                md = p.get("metadata")
+                if isinstance(md, str) and md:
+                    try:
+                        p["metadata"] = _json.loads(md)
+                    except Exception:
+                        pass
+                v = p.get("value")
+                if v is not None and not isinstance(v, str):
+                    p["value"] = str(v)
+                out.append(p)
+            return out
     
-    def add_preference(self, category: str, key: str, value: Any, context: Optional[str] = None, user_id: str = "", tier: str = "profile", source: str = "explicit", ttl_days: Optional[int] = None) -> Dict[str, Any]:
+    def add_preference(self, category: str, key: str, value: Any, context: Optional[str] = None, user_id: str = "", tier: str = "profile", source: str = "explicit", ttl_days: Optional[int] = None, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Add or update a preference. Tier determines write pattern:
 
         - profile: MERGE on (user_id, category, key) — dedup/upsert
@@ -295,7 +376,14 @@ class PICStore:
         - system:  CREATE — allow multiple, optional TTL
         """
         import uuid
+        import json as _json
         pref_id = f"pref_{uuid.uuid4().hex[:12]}"
+
+        # Neo4j properties are primitives — serialize structured metadata and
+        # non-string values (the iOS decoder expects value as String).
+        metadata_json = _json.dumps(metadata) if isinstance(metadata, dict) and metadata else None
+        if value is not None and not isinstance(value, str):
+            value = _json.dumps(value) if isinstance(value, (dict, list)) else str(value)
         label = {"profile": "ProfilePreference", "event": "EventPreference", "system": "SystemPreference"}.get(tier, "ProfilePreference")
 
         # Compute expiration timestamp if TTL provided
@@ -314,9 +402,10 @@ class PICStore:
                         p.context = $context,
                         p.source = $source,
                         p.tier = $tier,
+                        p.metadata = $metadata,
                         p.updated_at = datetime()
                 """, id=pref_id, user_id=user_id, category=category, key=key,
-                    value=value, context=context, source=source, tier=tier)
+                    value=value, context=context, source=source, tier=tier, metadata=metadata_json)
             else:
                 # CREATE: always new node (events/system are append-only)
                 session.run(f"""
@@ -329,11 +418,12 @@ class PICStore:
                         context: $context,
                         source: $source,
                         tier: $tier,
+                        metadata: $metadata,
                         created_at: datetime(),
                         expires_at: $expires_at
                     }})
                 """, id=pref_id, user_id=user_id, category=category, key=key,
-                    value=value, context=context, source=source, tier=tier, expires_at=expires_at)
+                    value=value, context=context, source=source, tier=tier, expires_at=expires_at, metadata=metadata_json)
 
             result = session.run(f"MATCH (p:{label} {{id: $id}}) RETURN p", id=pref_id)
             record = result.single()
@@ -727,6 +817,7 @@ class PreferenceCreate(BaseModel):
     tier: str = "profile"  # "profile" | "event" | "system"
     source: str = "explicit"  # "explicit" | "observed" | "consolidated"
     ttl_days: Optional[int] = None  # auto-expire for event/system tiers
+    metadata: Optional[Dict[str, Any]] = None  # structured fields (vehicle make/model, home city/state, ...)
 
 
 class PreferenceUpdate(BaseModel):
@@ -804,9 +895,29 @@ class GoalCreate(BaseModel):
 
 
 class ObservationCreate(BaseModel):
-    observation: str
+    observation: Optional[str] = None
     category: Optional[str] = None
     source: Optional[str] = None
+    # Structured payload sent by the iOS client's reportObservation:
+    # {type, category, key, value, confidence, source}
+    type: Optional[str] = None
+    key: Optional[str] = None
+    value: Optional[str] = None
+    confidence: Optional[float] = None
+
+
+class PulseEntryIn(BaseModel):
+    # One PulseCore row: health_snapshot | activity_log | nutrition_log |
+    # mood_log | mood_assessment | sleep_session | water_log |
+    # meditation_session | espresso_shot | body_metric
+    kind: str
+    client_id: str  # "<kind>:<sqlite row id>" — device-side idempotency key
+    timestamp: str  # ISO8601
+    data: Dict[str, Any] = {}
+
+
+class PulseSyncRequest(BaseModel):
+    entries: List[PulseEntryIn]
 
 
 # Routes
@@ -869,6 +980,7 @@ async def add_preference(
         tier=data.tier,
         source=data.source,
         ttl_days=data.ttl_days,
+        metadata=data.metadata,
     )
     if data.tier == "profile":
         return {"status": "upserted", "preference": preference}
@@ -956,6 +1068,16 @@ async def record_observation(
         source=data.source,
         user_id=uid,
     )
+    # G1: write-time embedding — semantic memory requires vectors on the node,
+    # not just ephemeral clustering-time computation.
+    try:
+        from embeddings import embed_and_tag_node
+        obs_text = observation.get("observation") or ""
+        obs_id = observation.get("id") or ""
+        if obs_id and obs_text:
+            await embed_and_tag_node(store.graph.driver, "Observation", obs_id, obs_text)
+    except Exception:
+        pass
     return {"status": "recorded", "observation": observation}
 
 
@@ -1025,6 +1147,45 @@ async def list_observations(
     return {"observations": observations, "count": len(observations)}
 
 
+@router.post("/observations")
+async def add_observation(
+    data: ObservationCreate,
+    x_user_id: str = Header(default=""),
+    authorization: str = Header(default=""),
+):
+    """Record an observation for the signed-in user.
+
+    Accepts either free-text `observation` or the iOS structured payload
+    (type/category/key/value/confidence). Structured fields are folded
+    into the JSON blob record_observation parses — `value` becomes the
+    clean text and the full payload is preserved as metadata.
+    """
+    uid = _resolve_user_id(x_user_id, authorization)
+    store = get_pic_store(uid)
+    text = data.observation
+    if not text and (data.type or data.key or data.value is not None):
+        import json as _json
+        text = _json.dumps({
+            k: v for k, v in {
+                "type": data.type,
+                "category": data.category,
+                "key": data.key,
+                "value": data.value,
+                "confidence": data.confidence,
+                "source": data.source,
+            }.items() if v is not None
+        })
+    if not text:
+        raise HTTPException(status_code=422, detail="observation or structured fields required")
+    obs = store.record_observation(
+        observation=text,
+        category=data.category,
+        source=data.source,
+        user_id=uid,
+    )
+    return {"status": "created", "observation": obs}
+
+
 @router.get("/health-profile")
 async def get_health_profile(
     x_user_id: str = Header(default=""),
@@ -1079,6 +1240,38 @@ async def get_weigh_ins(
         raise HTTPException(status_code=400, detail="user_id is required")
     store = get_pic_store(uid)
     return {"weigh_ins": store.get_weigh_ins(user_id=uid, limit=limit)}
+
+
+@router.post("/pulse/sync")
+async def pulse_sync(
+    data: PulseSyncRequest,
+    x_user_id: str = Header(default=""),
+    authorization: str = Header(default=""),
+):
+    """Merge PulseCore wellness entries (mood, nutrition, activity, sleep,
+    body metrics, meditation, water, espresso, health snapshots) into the
+    user's knowledge graph. Idempotent on (user_id, client_id)."""
+    uid = _resolve_user_id(x_user_id, authorization)
+    try:
+        store = get_pic_store(uid)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Authenticated user_id is required")
+    return store.record_pulse_entries([e.dict() for e in data.entries], user_id=uid)
+
+
+@router.get("/pulse/summary")
+async def get_pulse_summary(
+    days: int = 14,
+    x_user_id: str = Header(default=""),
+    authorization: str = Header(default=""),
+):
+    """Per-kind PulseCore counts + latest timestamps — agent recall surface."""
+    uid = _resolve_user_id(x_user_id, authorization)
+    try:
+        store = get_pic_store(uid)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Authenticated user_id is required")
+    return store.pulse_summary(user_id=uid, days=days)
 
 
 # =========================================================================

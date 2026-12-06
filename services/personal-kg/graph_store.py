@@ -38,6 +38,8 @@ class GraphStore:
     
     def connect(self):
         """Connect to Neo4j."""
+        if not self._password:
+            raise RuntimeError(f"No Neo4j credentials for {self._uri}; per-user graphs resolve them from Infisical")
         self.driver = GraphDatabase.driver(
             self._uri,
             auth=(self._user, self._password)
@@ -870,6 +872,26 @@ class GraphStore:
             )
             record = result.single()
             return bool(record and record["linked"])
+
+    def mark_observation_consolidated(self, observation_id: str) -> bool:
+        """Mark an observation as consolidated (status=consolidated).
+
+        Terminal state for observations folded into an Insight but not
+        promoted to a Preference. Without this, consolidated observations
+        remain 'new' and every daily run re-processes the same backlog,
+        creating duplicate insights.
+        """
+        with self.driver.session() as session:
+            result = session.run(
+                """
+                MATCH (o:Observation {id: $obs_id})
+                SET o.status = 'consolidated', o.updated_at = datetime()
+                RETURN o IS NOT NULL AS updated
+                """,
+                obs_id=observation_id,
+            )
+            record = result.single()
+            return bool(record and record["updated"])
 
     def mark_observation_promoted(self, observation_id: str) -> bool:
         """Mark an observation as promoted (status=promoted)."""

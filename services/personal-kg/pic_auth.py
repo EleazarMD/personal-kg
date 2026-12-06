@@ -21,12 +21,33 @@ continue to work, but any grant that IS presented must be valid/active.
 """
 
 import logging
+import os
 from datetime import datetime, timezone
+from typing import Optional
 
 import httpx
 from fastapi import Request, HTTPException
 
 from config import get_settings
+
+# Unified user-token verification. Loads unified_token.py by file path so the
+# CIG directory is never added to sys.path — importing pic_auth happens early
+# in api.py's import chain and a prepended CIG path would shadow this
+# package's own `api`/`events` modules.
+try:
+    import importlib.util as _ilu
+    _ut_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "..", "cig", "unified_token.py")
+    )
+    import sys as _sys
+    _spec = _ilu.spec_from_file_location("unified_token", _ut_path)
+    _mod = _ilu.module_from_spec(_spec)
+    _sys.modules["unified_token"] = _mod  # register before exec: @dataclass looks up sys.modules[__module__]
+    _spec.loader.exec_module(_mod)
+    _verify_unified = _mod.verify_token
+    _UNIFIED_AVAILABLE = True
+except Exception:
+    _UNIFIED_AVAILABLE = False
 
 logger = logging.getLogger("pic_auth")
 
@@ -38,6 +59,78 @@ WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 # Header a caller uses to present an active JIT grant (an approval-service
 # approval id whose status is 'approved').
 JIT_GRANT_HEADER = "X-JIT-Grant-Id"
+
+
+def _nextauth_secret() -> str:
+    """Resolve the unified-token signing secret: env, then Infisical /shared."""
+    s = os.environ.get("NEXTAUTH_SECRET", "")
+    if s:
+        return s
+    try:
+        import sys as _s
+        _inf = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "..", "infisical")
+        )
+        _added = os.path.isdir(_inf) and _inf not in _s.path
+        if _added:
+            _s.path.insert(0, _inf)
+        try:
+            from infisical_client import get_shared_secret
+        finally:
+            if _added:
+                _s.path.remove(_inf)
+        return get_shared_secret("NEXTAUTH_SECRET") or ""
+    except Exception:
+        return ""
+
+
+def _verify_unified_bearer(request: Request) -> Optional[str]:
+    """Verify a unified user JWT from the Authorization header.
+
+    Returns the token's user_id when the signature is valid, else None.
+    Identity derived here is authoritative — handlers resolve user_id from
+    the same token, so a forged X-User-Id cannot redirect access.
+    """
+    if not _UNIFIED_AVAILABLE:
+        return None
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return None
+    secret = _nextauth_secret()
+    if not secret:
+        return None
+    try:
+        ctx = _verify_unified(
+            auth[len("Bearer "):],
+            secret=secret,
+            revocation_checker=_make_jti_checker(),
+        )
+        return ctx.userId if ctx else None
+    except Exception:
+        return None
+
+
+def _make_jti_checker():
+    """JTI revocation checker against the revoked_tokens table (same as pic_routes)."""
+    try:
+        import psycopg2
+        _dsn = os.environ.get("DATABASE_URL", "postgresql://eleazar@localhost/ecosystem_unified")
+
+        def _check(jti: str) -> bool:
+            try:
+                conn = psycopg2.connect(_dsn)
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT 1 FROM revoked_tokens WHERE jti = %s LIMIT 1", (jti,))
+                        return cur.fetchone() is not None
+                finally:
+                    conn.close()
+            except Exception:
+                return False
+
+        return _check
+    except ImportError:
+        return None
 
 
 async def _check_jit_grant(request: Request) -> str:
@@ -151,6 +244,17 @@ async def verify_pic_auth(request: Request):
         request.url.path.startswith("/api/pic")
         or request.url.path.startswith("/api/pcg")
     ):
+        return
+
+    # --- Verified user-token path ---
+    # A unified JWT (issued by auth-service/mobile-login) authenticates the
+    # caller without the static PIC keys. The resolved user is bound to the
+    # token subject inside pic_routes._resolve_user_id, so every read and
+    # write is scoped to the token's own user — X-User-Id cannot redirect
+    # it, and the admin key never needs to ship in the iOS app.
+    unified_user = _verify_unified_bearer(request)
+    if unified_user:
+        request.state.unified_user_id = unified_user
         return
 
     auth_header = request.headers.get("X-PIC-Read-Key") or request.headers.get("X-PIC-Admin-Key")

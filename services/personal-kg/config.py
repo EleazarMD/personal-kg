@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     # Neo4j (Knowledge Graph)
     neo4j_uri: str = os.getenv("NEO4J_URI", "bolt://localhost:7687")
     neo4j_user: str = os.getenv("NEO4J_USER", "neo4j")
-    neo4j_password: str = os.getenv("NEO4J_PASSWORD", "password")
+    neo4j_password: str = os.getenv("NEO4J_PASSWORD", "")
     
     # ChromaDB (Vector Store)
     chromadb_path: str = os.getenv("CHROMADB_PATH", "./data/chromadb")
@@ -56,7 +56,7 @@ class Settings(BaseSettings):
     # Hyperspace backend (for push notification webhook)
     hyperspace_url: str = os.getenv("HYPERSPACE_URL", "http://localhost:8031")
     # Consolidation LLM model (for Dreaming pipeline insight summarization)
-    consolidation_model: str = os.getenv("CONSOLIDATION_MODEL", "muse-glimmer-30b")
+    consolidation_model: str = os.getenv("CONSOLIDATION_MODEL", "inkling-2-mini")
     summarization_model: str = os.getenv("SUMMARIZATION_MODEL", "claude-haiku-4-5")
     # Embedding vector dimensions. Must match `embedding_model`'s output.
     # nvidia/llama-3.2-nv-embedqa-1b-v2 => 2048, nomic-embed-text => 768. If you change

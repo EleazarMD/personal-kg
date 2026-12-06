@@ -4,6 +4,20 @@
 **Engine**: Hatchet (`services/workflows/`) orchestrates. PCG is the durable
 personal-context substrate. CIG owns the social/comms graph.
 
+
+> **Status correction (2026-12-06).** The checkboxes below are historical and
+> were never maintained; see `MEMORY_ARCHITECTURE.md` for the authoritative
+> current state. As of 2026-12-06: Phase A schema/routes/embeddings exist and
+> are operational (vector indexes rebuilt at correct 2048 dims; write-time
+> embedding live; semantic query at POST /api/pcg/memory/query; correction
+> verbs at POST /api/pcg/memory/correct; preference lifecycle + contradiction
+> detection in nightly consolidation; tiered capsule core/deep). Phase C1
+> consolidation runs via shell cron, NOT a Hatchet worker. Phase B (workflow
+> consumer wiring — contact-context in drafting, Interaction recording,
+> AUDITED_BY edges) remains UNIMPLEMENTED and is the largest functional gap:
+> memory is built but not yet load-bearing in actuation. CommunicationStyle
+> crystallization path exists but the population is still near zero.
+
 ---
 
 ## Terminology
