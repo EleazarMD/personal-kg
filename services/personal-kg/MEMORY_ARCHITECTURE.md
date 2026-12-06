@@ -95,3 +95,17 @@ tiered capsule, per-user isolation, nightly cron.
 Not yet working: CommunicationStyle population (0 rows), consumer wiring of
 memory into drafting workflows (Phase B never landed), insight approval drain
 surface, multi-user parity beyond Eleazar.
+
+## The actuation integration contract (G6 — 2026-12-06)
+
+`GET /api/pcg/composition-context?contact=<email>&topic=<text>` is the
+single-call memory bundle for drafting/composition workflows. It returns:
+capsule_core (identity + top preferences), communication_styles,
+contact_memory, and relevant_preferences (vector-matched on topic).
+
+Consumer contract: composition workflows call this BEFORE drafting, inject
+the bundle into the composition prompt, then record the outcome as an
+observation after send — closing the loop that enriches future memory.
+Remaining wiring: the Hatchet email workflows in CIG `workflows/` must make
+this call; the endpoint is live and validated (capsule 1.7k chars + 5
+vector-ranked preferences per call).
