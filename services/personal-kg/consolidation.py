@@ -345,7 +345,7 @@ class ConsolidationService:
                 # 4. Promote high-confidence clusters
                 if len(cluster) >= 2 and confidence >= 0.5:
                     try:
-                        self._promote_cluster(cluster, summary, confidence, user_id=user_id)
+                        await self._promote_cluster(cluster, summary, confidence, user_id=user_id)
                         stats["promotions"] += 1
                     except Exception as e:
                         log.warning("Promotion failed: %s", e)
@@ -631,14 +631,16 @@ class ConsolidationService:
         except Exception as e:
             log.debug("Consolidation notification failed (non-blocking): %s", e)
 
-    def _promote_cluster(
+    async def _promote_cluster(
         self,
         cluster: List[Dict[str, Any]],
         summary: str,
         confidence: float,
         user_id: str = "",
     ) -> None:
-        """Promote a high-confidence cluster to a Preference."""
+        """Promote a high-confidence cluster to a Preference. Communication-
+        category clusters additionally crystallize into CommunicationStyle
+        nodes — the personalization substrate the capsule serves."""
         # Extract category from first observation
         first = cluster[0]
         category = first.get("category", "general")
@@ -664,6 +666,44 @@ class ConsolidationService:
                     self.store.link_observation_promoted_to(obs_id, "Preference", pref_id)
                     # Mark observation as promoted
                     self.store.mark_observation_promoted(obs_id)
+
+        # Embed the promoted preference — without this the promotion writes
+        # memory the semantic plane can never retrieve.
+        if pref_id:
+            try:
+                from embeddings import embed_and_tag_node
+                await embed_and_tag_node(self.store.driver, "Preference", pref_id, summary)
+            except Exception:
+                pass
+
+        # Communication-style crystallization: clusters about how the user
+        # writes/communicates become CommunicationStyle nodes, not just
+        # preferences — the capsule's personalization layer reads these.
+        comm_cats = {"communication", "email", "style", "writing", "tone", "correspondence"}
+        if str(category or "").lower() in comm_cats:
+            try:
+                style_id = f"style_{uuid.uuid4().hex[:12]}"
+                with self.store.driver.session() as _s:
+                    _s.run(
+                        """
+                        MERGE (cs:CommunicationStyle {user_id: $uid, context: $ctx})
+                        ON CREATE SET cs.id = $sid, cs.created_at = datetime()
+                        SET cs.style_summary = $summary, cs.confidence = $conf,
+                            cs.updated_at = datetime(), cs.source = 'consolidated'
+                        """,
+                        uid=user_id or "", ctx=str(category or "general"),
+                        sid=style_id, summary=summary, conf=confidence,
+                    )
+                    row = _s.run(
+                        "MATCH (cs:CommunicationStyle {user_id: $uid, context: $ctx}) RETURN cs.id AS id",
+                        uid=user_id or "", ctx=str(category or "general"),
+                    ).single()
+                if row and row["id"]:
+                    from embeddings import embed_and_tag_node
+                    await embed_and_tag_node(self.store.driver, "CommunicationStyle", row["id"], summary)
+                log.info("Crystallized CommunicationStyle for category %s", category)
+            except Exception as e:
+                log.warning("CommunicationStyle crystallization failed: %s", e)
 
         log.info("Promoted cluster (%d obs) → Preference %s", len(cluster), pref_id)
 
