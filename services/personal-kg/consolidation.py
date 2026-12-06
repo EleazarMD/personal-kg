@@ -56,7 +56,7 @@ async def cluster_observations(
     As a last resort, groups by category.
     """
     # Try embedding-based clustering
-    if embedder and embedder.is_known_healthy:
+    if embedder and embedder.is_known_healthy is not False:
         try:
             obs_texts = []
             obs_to_embed = []
@@ -145,10 +145,10 @@ async def _summarize_cluster(
         "You are a personal context consolidation agent. Below are recent "
         "observations about a user. Summarize them into a single concise "
         "insight (1-2 sentences). Then rate your confidence (0.0-1.0) that "
-        "this represents a durable preference or pattern.\\n\\n"
-        f"Observations ({len(observations)}):\\n"
-        + "\\n".join(f"- {t}" for t in obs_texts)
-        + "\\n\\nRespond in format:\\nINSIGHT: <text>\\nCONFIDENCE: <0.0-1.0>"
+        "this represents a durable preference or pattern.\n\n"
+        f"Observations ({len(observations)}):\n"
+        + "\n".join(f"- {t}" for t in obs_texts)
+        + "\n\nRespond in format:\nINSIGHT: <text>\nCONFIDENCE: <0.0-1.0>"
     )
 
     try:
@@ -159,13 +159,14 @@ async def _summarize_cluster(
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {settings.ai_gateway_api_key or 'ai-gateway-api-key-2024'}",
                     "X-API-Key": settings.ai_gateway_api_key or 'ai-gateway-api-key-2024',
+                    "X-Service-Id": "pcg",
                 },
                 json={
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.3,
                     "max_tokens": 1000,
-                    "chat_template_kwargs": {"enable_thinking": False},
+                    "reasoning_effort": "low",
                 },
             ) as resp:
                 if resp.status != 200:
@@ -200,7 +201,7 @@ def _parse_llm_response(content: str) -> Tuple[str, float]:
             content = content[idx:].strip()
     insight = ""
     confidence = 0.5
-    for line in content.strip().split("\\n"):
+    for line in content.strip().split("\n"):
         if line.upper().startswith("INSIGHT:"):
             insight = line[len("INSIGHT:"):].strip()
         elif line.upper().startswith("CONFIDENCE:"):
@@ -211,7 +212,7 @@ def _parse_llm_response(content: str) -> Tuple[str, float]:
     if not insight:
         if not content:
             return ("", 0.0)
-        insight = content.strip().split("\\n")[0]
+        insight = content.strip().split("\n")[0]
     return insight, max(0.0, min(1.0, confidence))
 
 
@@ -287,7 +288,9 @@ class ConsolidationService:
                 try:
                     with self.store.driver.session() as dedup_s:
                         existing = dedup_s.run(
-                            'MATCH (i:Insight {date: \\}) WHERE i.title CONTAINS \\ OR \\ CONTAINS i.title RETURN count(i) as c',
+                            "MATCH (i:Insight {date: $date}) "
+                            "WHERE i.title CONTAINS $frag OR $frag CONTAINS i.title "
+                            "RETURN count(i) AS c",
                             date=started_at.strftime('%Y-%m-%d'),
                             frag=summary[:40],
                         ).single()
@@ -302,21 +305,23 @@ class ConsolidationService:
                     date=started_at.strftime("%Y-%m-%d"),
                     title=summary[:80],
                     summary=summary,
-                    confidence=confidence,
+                    source_observation_ids=[o.get("id") for o in cluster if o.get("id")],
                     cluster_size=len(cluster),
-                    insight_type=InsightType.PATTERN,
+                    mean_confidence=confidence,
                     embedding=embedding,
                 )
 
                 self.store.create_insight(insight)
                 stats["insights_created"] += 1
 
-                # Link insight to observations via :CONSOLIDATES
+                # Link insight to observations via :CONSOLIDATES and mark them
+                # consolidated so future runs do not reprocess the same backlog.
                 for obs in cluster:
                     obs_id = obs.get("id")
                     if obs_id:
                         try:
                             self.store.link_consolidates(insight_id, obs_id)
+                            self.store.mark_observation_consolidated(obs_id)
                         except Exception as e:
                             log.warning("link_consolidates failed: %s", e)
 
@@ -429,11 +434,27 @@ class ConsolidationService:
 
 # ─── Module singleton ───────────────────────────────────────────────
 
-_service: Optional[ConsolidationService] = None
+_services: Dict[str, ConsolidationService] = {}
 
 
-def get_consolidation_service() -> ConsolidationService:
-    global _service
-    if _service is None:
-        _service = ConsolidationService()
-    return _service
+def get_consolidation_service(user_id: str = "") -> ConsolidationService:
+    """Return a consolidation service bound to the requesting user's graph.
+
+    Per-user memory isolation: each user's observations live in their own
+    Neo4j instance. Without a user-scoped store, consolidation for any
+    non-default user silently scans the wrong graph and finds nothing.
+    """
+    key = user_id or "__default__"
+    if key not in _services:
+        store = None
+        if user_id:
+            try:
+                from pic_routes import get_pic_store
+                store = get_pic_store(user_id).graph
+            except Exception as e:
+                log.warning(
+                    "Per-user store resolution failed for %s, falling back to default graph: %s",
+                    user_id[:8], e,
+                )
+        _services[key] = ConsolidationService(graph_store=store)
+    return _services[key]
