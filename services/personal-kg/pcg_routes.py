@@ -18,6 +18,7 @@ AGENTIFICATION_PLAN.md for the terminology note (PIC is legacy).
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime
 from typing import Optional
@@ -25,6 +26,8 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, Header
 
 from graph_store import GraphStore
+
+log = logging.getLogger(__name__)
 from models import (
     CommunicationStyle,
     CommunicationStyleCreate,
@@ -236,10 +239,20 @@ async def get_contact_context(
 
 
 @router.get("/insights/recent")
-async def list_recent_insights(limit: int = Query(10, ge=1, le=100)):
+async def list_recent_insights(
+    limit: int = Query(10, ge=1, le=100),
+    x_user_id: str = Header(default=""),
+    authorization: str = Header(default=""),
+):
     """Most recent daily-consolidation insights. Used by Nova skill
-    `pcg_insights` (Phase C3) and any dashboard surface."""
-    insights = _store().list_recent_insights(limit=limit)
+    `pcg_insights` (Phase C3) and any dashboard surface.
+    Per-user: insights live in each user's own Neo4j instance."""
+    from pic_routes import get_pic_store, _resolve_user_id as _pic_resolve_uid
+    uid = _pic_resolve_uid(x_user_id, authorization)
+    if not uid:
+        raise HTTPException(status_code=401, detail="Authenticated user_id is required")
+    store = get_pic_store(uid)
+    insights = store.graph.list_recent_insights(limit=limit)
     return {"insights": insights, "count": len(insights)}
 
 
@@ -350,19 +363,9 @@ async def trigger_consolidation(
     """Manually trigger the consolidation (Dreaming) pipeline.
     Returns summary stats from the run.
     Routes to the signed-in user PCG via X-User-Id."""
-    uid = x_user_id
-    if not uid and authorization.startswith("Bearer "):
-        try:
-            import sys as _sys, os as _os
-            _cig_path = _os.path.join(_os.path.dirname(__file__), "..", "..", "..", "cig")
-            if _os.path.isdir(_cig_path) and _cig_path not in _sys.path:
-                _sys.path.insert(0, _cig_path)
-            from unified_token import verify_token as _verify
-            claims = _verify(authorization[7:])
-            uid = claims.get("user_id", "") if claims else ""
-        except Exception:
-            pass
-    service = get_consolidation_service()
+    from pic_routes import _resolve_user_id as _pic_resolve_uid
+    uid = _pic_resolve_uid(x_user_id, authorization)
+    service = get_consolidation_service(uid)
     stats = await service.run(lookback_hours=lookback_hours, user_id=uid)
     return stats
 
@@ -371,6 +374,7 @@ async def trigger_consolidation(
 async def get_context_capsule(
     surface: str = Query("email", description=f"Surface: {', '.join(VALID_SURFACES)}"),
     contact: Optional[str] = Query(None, description="Contact email (email surface only)"),
+    tier: str = Query("deep", description="core = identity+top preferences only (cheap, every-turn); deep = full assembly (expensive, occasional)"),
     max_prefs: int = Query(15, ge=1, le=50),
     max_obs: int = Query(5, ge=0, le=20),
     x_user_id: str = Header(default=""),
@@ -383,21 +387,16 @@ async def get_context_capsule(
     /api/pic/* routes). Ensures both Atlas IDE and Nova get the same
     capsule for the same user.
     """
-    uid = x_user_id
-    if not uid and authorization.startswith("Bearer "):
-        try:
-            import sys as _sys, os as _os
-            _cig_path = _os.path.join(_os.path.dirname(__file__), "..", "..", "..", "cig")
-            if _os.path.isdir(_cig_path) and _cig_path not in _sys.path:
-                _sys.path.insert(0, _cig_path)
-            from unified_token import verify_token as _verify
-            claims = _verify(authorization[7:])
-            uid = claims.get("user_id", "") if claims else ""
-        except Exception:
-            pass
+    from pic_routes import _resolve_user_id as _pic_resolve_uid
+    uid = _pic_resolve_uid(x_user_id, authorization)
 
     if not uid:
         raise HTTPException(status_code=401, detail="Authenticated user_id is required")
+    if tier == "core":
+        max_obs = 0
+        if max_prefs > 8:
+            max_prefs = 8
+        contact = None
     service = get_exomind_service(uid)
     capsule = service.build_capsule(
         surface=surface,
@@ -407,6 +406,278 @@ async def get_context_capsule(
         user_id=uid,
     )
     return {"surface": surface, "capsule": capsule}
+
+
+# =========================================================================
+# Semantic memory plane (G2/G3 — 2026-12-06)
+# =========================================================================
+
+
+@router.post("/memory/query")
+async def memory_query(
+    data: dict,
+    x_user_id: str = Header(default=""),
+    authorization: str = Header(default=""),
+):
+    """Semantic search over the user's memory — observations, preferences,
+    and insights — via Neo4j vector indexes. This is the read path for
+    'what do I know similar to this' that rule-based capsule assembly
+    cannot answer.
+
+    Body: {"query": str, "limit": int (default 8), "kinds": optional list
+    of 'observation' | 'preference' | 'insight'}.
+    """
+    from pic_routes import get_pic_store, _resolve_user_id as _pic_resolve_uid
+    from embeddings import get_embedder
+
+    uid = _pic_resolve_uid(x_user_id, authorization)
+    if not uid:
+        raise HTTPException(status_code=401, detail="Authenticated user_id is required")
+
+    query = str(data.get("query") or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="query is required")
+    limit = int(data.get("limit") or 8)
+    limit = max(1, min(limit, 50))
+    kinds = data.get("kinds") or ["observation", "preference", "insight"]
+
+    vec = await get_embedder().embed(query)
+    if not vec:
+        raise HTTPException(status_code=503, detail="embedding service unavailable")
+
+    index_map = {
+        "observation": ("observation_embedding", "Observation"),
+        "preference": ("preference_embedding", "Preference"),
+        "insight": ("insight_embedding", "Insight"),
+    }
+    store = get_pic_store(uid)
+    results = []
+    for kind in kinds:
+        pair = index_map.get(str(kind))
+        if not pair:
+            continue
+        index, label = pair
+        try:
+            with store.graph.driver.session() as session:
+                rows = session.run(
+                    """
+                    CALL db.index.vector.queryNodes($index, $k, $emb)
+                    YIELD node, score
+                    RETURN node, score
+                    """,
+                    index=index, k=limit, emb=vec,
+                )
+                for r in rows:
+                    node = dict(r["node"])
+                    node.pop("embedding", None)
+                    results.append({
+                        "kind": kind,
+                        "score": r["score"],
+                        "node": node,
+                    })
+        except Exception as e:
+            log.warning("memory/query index %s failed: %s", index, e)
+
+    results.sort(key=lambda x: x.get("score") or 0, reverse=True)
+    results = results[:limit]
+    return {"query": query, "results": results, "count": len(results)}
+
+
+@router.post("/memory/correct")
+async def memory_correct(
+    data: dict,
+    x_user_id: str = Header(default=""),
+    authorization: str = Header(default=""),
+):
+    """Memory correction verbs — the trust-maintenance write path.
+
+    Actions:
+      invalidate — mark a node invalid (wrong when written, or no longer true)
+      correct    — write a corrected Preference and link it CORRECTS-> the target
+
+    Body: {"target_id": str, "action": "invalidate"|"correct",
+           "correction_text": str (required for correct),
+           "reason": str, "category": str (for correct), "confidence": float}
+    Every correction carries provenance: who/what corrected it, when, why.
+    """
+    from pic_routes import get_pic_store, _resolve_user_id as _pic_resolve_uid
+    import uuid as _uuid
+
+    uid = _pic_resolve_uid(x_user_id, authorization)
+    if not uid:
+        raise HTTPException(status_code=401, detail="Authenticated user_id is required")
+
+    target_id = str(data.get("target_id") or "").strip()
+    action = str(data.get("action") or "").strip()
+    reason = str(data.get("reason") or "").strip()
+    if not target_id or action not in ("invalidate", "correct"):
+        raise HTTPException(status_code=400, detail="target_id and action invalidate|correct are required")
+
+    store = get_pic_store(uid)
+    driver = store.graph.driver
+
+    # Locate the target across memory labels
+    with driver.session() as session:
+        row = session.run(
+            """
+            MATCH (n) WHERE n.id = $id
+              AND (n:Observation OR n:Preference OR n:ProfilePreference
+                   OR n:EventPreference OR n:SystemPreference OR n:Insight)
+            RETURN labels(n) AS labels
+            """,
+            id=target_id,
+        ).single()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"memory node {target_id} not found")
+
+    if action == "invalidate":
+        with driver.session() as session:
+            session.run(
+                """
+                MATCH (n {id: $id})
+                SET n.status = 'invalidated', n.valid = false,
+                    n.invalidated_at = datetime(), n.invalidation_reason = $reason,
+                    n.invalidated_by = $by
+                """,
+                id=target_id, reason=reason, by=f"user:{uid}",
+            )
+        return {"status": "invalidated", "target_id": target_id}
+
+    # correct — write a superseding preference linked CORRECTS-> target
+    correction_text = str(data.get("correction_text") or "").strip()
+    if not correction_text:
+        raise HTTPException(status_code=400, detail="correction_text is required for correct")
+    category = str(data.get("category") or "correction")
+    confidence = float(data.get("confidence") or 0.9)
+    new_id = f"pref_{_uuid.uuid4().hex[:12]}"
+    with driver.session() as session:
+        session.run(
+            """
+            MATCH (old {id: $target_id})
+            CREATE (p:Preference {
+                id: $new_id, user_id: $uid, category: $category, key: $key,
+                value: $value, scope: 'global', source: 'correction',
+                confidence: $confidence, created_at: datetime()
+            })
+            CREATE (p)-[r:CORRECTS {
+                reason: $reason, created_at: datetime(), corrected_by: $by
+            }]->(old)
+            SET old.status = 'corrected', old.corrected_at = datetime()
+            """,
+            target_id=target_id, new_id=new_id, uid=uid, category=category,
+            key=f"correction_{_uuid.uuid4().hex[:6]}", value=correction_text,
+            confidence=confidence, reason=reason, by=f"user:{uid}",
+        )
+    # Embed the correction at write time
+    try:
+        from embeddings import embed_and_tag_node
+        await embed_and_tag_node(driver, "Preference", new_id, correction_text)
+    except Exception:
+        pass
+    return {"status": "corrected", "target_id": target_id, "correction_id": new_id}
+
+
+# =========================================================================
+# Composition context — the G6 consumer integration surface (2026-12-06)
+# =========================================================================
+
+
+@router.get("/composition-context")
+async def composition_context(
+    contact: Optional[str] = Query(None, description="Contact email being addressed"),
+    topic: Optional[str] = Query(None, description="What the composition is about — drives semantic memory retrieval"),
+    x_user_id: str = Header(default=""),
+    authorization: str = Header(default=""),
+):
+    """One-call memory bundle for drafting workflows — the load-bearing read
+    path that makes personal memory part of actuation. Bundles what a composer
+    needs in a single round trip instead of three:
+
+      identity + top preferences     (capsule core tier — who the user is)
+      communication styles           (how the user writes)
+      contact context                (relationship state, if contact given)
+      semantically relevant memory   (vector search on topic, if given)
+
+    Consumer contract (email-respond / compose workflows): call this BEFORE
+    drafting, inject the result into the composition prompt, then record the
+    outcome as an Interaction/observation after send — closing the loop that
+    makes future composition context richer.
+    """
+    from pic_routes import get_pic_store, _resolve_user_id as _pic_resolve_uid
+
+    uid = _pic_resolve_uid(x_user_id, authorization)
+    if not uid:
+        raise HTTPException(status_code=401, detail="Authenticated user_id is required")
+
+    store = get_pic_store(uid)
+    bundle: dict = {"user_id": uid}
+
+    # 1. capsule core tier — identity + top preferences, cheap
+    try:
+        capsule = get_exomind_service(uid).build_capsule(
+            surface="email", contact_email=None, max_preferences=8, max_observations=0, user_id=uid,
+        )
+        bundle["capsule_core"] = str(capsule or "")
+    except Exception as e:
+        bundle["capsule_core"] = ""
+        bundle.setdefault("warnings", []).append(f"capsule: {e}")
+
+    # 2. communication styles — how the user writes
+    try:
+        with store.graph.driver.session() as session:
+            rows = session.run(
+                """
+                MATCH (cs:CommunicationStyle)
+                WHERE coalesce(cs.user_id, $uid) = $uid OR cs.user_id IS NULL
+                RETURN cs.context AS context, cs.style_summary AS style,
+                       cs.confidence AS confidence
+                ORDER BY cs.updated_at DESC LIMIT 5
+                """,
+                uid=uid,
+            )
+            bundle["communication_styles"] = [dict(r) for r in rows]
+    except Exception as e:
+        bundle["communication_styles"] = []
+        bundle.setdefault("warnings", []).append(f"styles: {e}")
+
+    # 3. contact context — relationship state for the addressee
+    if contact:
+        try:
+            with store.graph.driver.session() as session:
+                rows = session.run(
+                    """
+                    MATCH (o:Observation)
+                    WHERE toLower(o.observation) CONTAINS toLower($contact)
+                    RETURN o.observation AS observation, o.created_at AS at
+                    ORDER BY o.created_at DESC LIMIT 5
+                    """,
+                    contact=contact,
+                )
+                bundle["contact_memory"] = [dict(r) for r in rows]
+        except Exception as e:
+            bundle["contact_memory"] = []
+            bundle.setdefault("warnings", []).append(f"contact: {e}")
+
+    # 4. semantic memory on the composition topic
+    if topic:
+        try:
+            from embeddings import get_embedder
+            vec = await get_embedder().embed(topic)
+            if vec:
+                with store.graph.driver.session() as session:
+                    rows = session.run(
+                        """
+                        CALL db.index.vector.queryNodes('preference_embedding', 5, $emb)
+                        YIELD node, score
+                        RETURN node.value AS value, node.category AS category, score
+                        """,
+                        emb=vec,
+                    )
+                    bundle["relevant_preferences"] = [dict(r) for r in rows]
+        except Exception as e:
+            bundle.setdefault("warnings", []).append(f"semantic: {e}")
+
+    return bundle
 
 
 # =========================================================================
@@ -452,18 +723,8 @@ async def sync_interventions(
     links to :WorkflowRun if the workflow_id matches an existing run.
     Routes to the signed-in user PCG via X-User-Id."""
     # Resolve user_id (same as pic_routes)
-    uid = x_user_id
-    if not uid and authorization.startswith("Bearer "):
-        try:
-            import sys as _sys, os as _os
-            _cig_path = _os.path.join(_os.path.dirname(__file__), "..", "..", "..", "cig")
-            if _os.path.isdir(_cig_path) and _cig_path not in _sys.path:
-                _sys.path.insert(0, _cig_path)
-            from unified_token import verify_token as _verify
-            claims = _verify(authorization[7:])
-            uid = claims.get("user_id", "") if claims else ""
-        except Exception:
-            pass
+    from pic_routes import _resolve_user_id as _pic_resolve_uid
+    uid = _pic_resolve_uid(x_user_id, authorization)
     # Import the per-user store resolver from pic_routes
     from pic_routes import get_pic_store, _resolve_user_id as _pic_resolve_uid
     uid = _pic_resolve_uid(uid, authorization)
@@ -482,7 +743,7 @@ async def sync_interventions(
             # Add structured fields
             obs_id = obs.get('id')
             if obs_id:
-                with store.driver.session() as session:
+                with store.graph.driver.session() as session:
                     session.run(
                         """
                         MATCH (o:Observation {id: $id})
@@ -571,24 +832,17 @@ async def update_insight_status(
     """Update an insight's status. Used by the approval queue HITL gate.
     When status='promoted', the insight is marked as reviewed and its
     summary becomes a preference. When status='rejected', it's discarded."""
-    from graph_store import GraphStore
-    store = GraphStore()
+    from pic_routes import get_pic_store, _resolve_user_id as _pic_resolve_uid
+    uid = _pic_resolve_uid(x_user_id, authorization)
+    if not uid:
+        raise HTTPException(status_code=401, detail="Authenticated user_id is required")
+    store = get_pic_store(uid).graph
     if not store.driver:
         store.connect()
 
     # Resolve user_id
-    uid = x_user_id
-    if not uid and authorization.startswith("Bearer "):
-        try:
-            import sys as _sys, os as _os
-            _cig_path = _os.path.join(_os.path.dirname(__file__), "..", "..", "..", "cig")
-            if _os.path.isdir(_cig_path) and _cig_path not in _sys.path:
-                _sys.path.insert(0, _cig_path)
-            from unified_token import verify_token as _verify
-            claims = _verify(authorization[7:])
-            uid = claims.get("user_id", "") if claims else ""
-        except Exception:
-            pass
+    from pic_routes import _resolve_user_id as _pic_resolve_uid
+    uid = _pic_resolve_uid(x_user_id, authorization)
 
     updated = store.update_insight_status(insight_id, status)
     if not updated:
