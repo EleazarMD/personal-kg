@@ -970,7 +970,7 @@ class GraphStore:
                 sent_message_id=draft.sent_message_id,
                 user_edits=draft.user_edits,
                 rejection_reason=draft.rejection_reason,
-                metadata=draft.metadata or {},
+                metadata=json.dumps(draft.metadata),
             )
             # Cross-subgraph edge into CIG. MATCH-only: never mutate :Email.
             if draft.in_reply_to_email_id:
@@ -986,13 +986,25 @@ class GraphStore:
                 )
         return draft
 
+    @staticmethod
+    def _email_draft_from_node(node) -> Dict[str, Any]:
+        draft = dict(node)
+        metadata = draft.get("metadata")
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except json.JSONDecodeError:
+                metadata = None
+        draft["metadata"] = metadata if isinstance(metadata, dict) else {}
+        return draft
+
     def get_email_draft(self, draft_id: str) -> Optional[Dict[str, Any]]:
         with self.driver.session() as session:
             result = session.run(
                 "MATCH (d:EmailDraft {id: $id}) RETURN d", id=draft_id
             )
             record = result.single()
-            return dict(record["d"]) if record else None
+            return self._email_draft_from_node(record["d"]) if record else None
 
     def list_email_drafts(
         self,
@@ -1022,7 +1034,7 @@ class GraphStore:
                 """,
                 **params,
             )
-            return [dict(r["d"]) for r in result]
+            return [self._email_draft_from_node(r["d"]) for r in result]
 
     def update_email_draft(
         self,
@@ -1066,7 +1078,7 @@ class GraphStore:
             params: Dict[str, Any] = {"id": draft_id}
             for key, value in updates.items():
                 set_fragments.append(f"d.{key} = ${key}")
-                params[key] = value
+                params[key] = json.dumps(value) if key == "metadata" and value is not None else value
             if bump_edits:
                 set_fragments.append("d.user_edits = coalesce(d.user_edits,0) + 1")
             set_fragments.append("d.updated_at = datetime()")
@@ -1081,7 +1093,7 @@ class GraphStore:
                 **params,
             )
             record = result.single()
-            return dict(record["d"]) if record else None
+            return self._email_draft_from_node(record["d"]) if record else None
 
     # =========================================================================
     # THE cross-subgraph traversal — the reason this whole design exists.
